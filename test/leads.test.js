@@ -686,3 +686,50 @@ test('legacy notes created before migration 003 retain their text in notes.conte
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+// --- Leads list N+1 query regression (Bug 3) ---
+
+test('GET /api/leads returns owner names and note counts without N+1 queries', async () => {
+  const t = await startTestServer({ trackQueries: true });
+  try {
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (id, name, email, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertLead.run(301, 'Lead One', 'one@mail.example', 'msg 1', 'sales', 2, '2026-12-20T10:00:00.000Z');
+    insertLead.run(302, 'Lead Two', 'two@mail.example', 'msg 2', 'sales', 4, '2026-12-20T11:00:00.000Z');
+    insertLead.run(303, 'Lead Three', 'three@mail.example', 'msg 3', 'sales', null, '2026-12-20T12:00:00.000Z');
+    insertLead.run(304, 'Lead Four', 'four@mail.example', 'msg 4', 'sales', 4, '2026-12-20T13:00:00.000Z');
+
+    const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+    insertNote.run(301, 2, 'First note', 'First note');
+    insertNote.run(301, 4, 'Second note', 'Second note');
+    insertNote.run(303, 2, 'Note on unassigned', 'Note on unassigned');
+
+    t.queryTracker.reset();
+    const res = await t.request('/api/leads', { userId: 2 });
+    const queryCount = t.queryTracker.getCount();
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.length, 4);
+
+    const byId = new Map(res.body.map((lead) => [lead.id, lead]));
+    assert.equal(byId.get(301).owner_name, 'User 2');
+    assert.equal(byId.get(301).notes_count, 2);
+    assert.equal(byId.get(302).owner_name, 'User 4');
+    assert.equal(byId.get(302).notes_count, 0);
+    assert.equal(byId.get(303).owner_name, null);
+    assert.equal(byId.get(303).notes_count, 1);
+    assert.equal(byId.get(304).owner_name, 'User 4');
+    assert.equal(byId.get(304).notes_count, 0);
+
+    assert.ok(
+      queryCount <= 2,
+      `Expected at most 2 prepared queries (auth + leads list), got ${queryCount}`,
+    );
+  } finally {
+    await t.close();
+  }
+});
