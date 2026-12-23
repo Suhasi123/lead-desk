@@ -71,9 +71,20 @@ Add a new numbered file to `server/migrations/`. The runner records each applied
 
 ## Production
 
-- The API runs on AWS Lambda in the Mumbai region (ap-south-1), so the server clock is in IST.
+- The API runs on AWS Lambda in the Mumbai region (ap-south-1). Do not assume the runtime's local timezone is IST — digest and daily-counter logic explicitly calculate IST (`+05:30`) boundaries independently of the server clock.
 - Lambda runs several copies of the API at the same time and routes each request to any of them. Copies that sit idle are frozen and later shut down.
 - The database is a hosted SQLite service. Every query is a network round trip of about 10 ms.
 - A scheduler calls `POST /api/internal/digest` every day at 9:00 AM IST.
 - The enquiry form is embedded on several client websites. Mobile users on slow connections often tap Send more than once.
-- Migrations `001` to `003` have all been applied in production.
+- Migrations `001` to `003` have already been applied in production; `004_submission_idempotency.sql` and `005_backfill_note_content.sql` are new migrations to apply.
+
+## Fixes & regression coverage
+
+Details are documented in [INCIDENTS.md](./INCIDENTS.md). Summary:
+
+1. **Daily digest timezone (`server/lib/digest.js`, `test/digest.test.js`):** Start boundary explicitly uses `+05:30` instead of local midnight. Verified under a `TZ=UTC` child process.
+2. **Daily lead counter (`server/app.js`, `test/leads.test.js`):** `GET /api/stats` counts persisted `leads` rows for the current IST day instead of reading process-local memory.
+3. **Leads list N+1 queries (`server/app.js`, `test/helpers.js`, `test/leads.test.js`):** `GET /api/leads` uses a single SQL query with `LEFT JOIN` and a correlated `COUNT(*)` subquery. Verified with query instrumentation (`<= 2` queries).
+4. **Team-based authorization (`server/lib/access.js`, `server/app.js`, `test/leads.test.js`):** Restricted managers to their own team and applied `leadScope(req.user)` to `GET /api/leads/:id` and `POST /api/leads/:id/notes` (18 HTTP-level tests).
+5. **Legacy note content (`server/migrations/005_backfill_note_content.sql`, `server/seed.js`, `test/leads.test.js`):** Added forward migration `005` to backfill `NULL`/empty `notes.content` from `notes.body` without overwriting non-empty content or editing migration `003`. Updated `seed.js` to populate both columns.
+6. **Submission idempotency (`server/migrations/004_submission_idempotency.sql`, `server/app.js`, `web/src/EnquiryForm.jsx`, `test/leads.test.js`):** Added a partial unique index on non-`NULL` `leads.submission_id`, atomic insert-first `ON CONFLICT ... DO NOTHING` handling before sending email, and submit button disabling / double-click guarding in the form.
