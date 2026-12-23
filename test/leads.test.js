@@ -631,3 +631,58 @@ test('migration 004 preserves existing NULL submission_ids and enforces uniquene
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+// --- Migration 003 legacy note content backfill (Bug 5) ---
+
+test('legacy notes created before migration 003 retain their text in notes.content after migrating', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'lead-desk-notes-mig-'));
+  const db = openDb(':memory:');
+  try {
+    const migrationsDir = fileURLToPath(new URL('../server/migrations', import.meta.url));
+    for (const file of ['001_init.sql', '002_notes.sql']) {
+      copyFileSync(join(migrationsDir, file), join(tempDir, file));
+    }
+    migrate(db, tempDir);
+
+    addUser(db, { id: 1, role: 'admin', team: 'sales' });
+    const leadResult = db
+      .prepare('INSERT INTO leads (name, email, message) VALUES (?, ?, ?)')
+      .run('Legacy Lead', 'legacy@mail.example', 'Original enquiry');
+    const originalBody = 'Follow-up call scheduled for tomorrow morning.';
+    const noteResult = db
+      .prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)')
+      .run(Number(leadResult.lastInsertRowid), 1, originalBody);
+
+    for (const file of ['003_notes_content.sql', '004_submission_idempotency.sql']) {
+      copyFileSync(join(migrationsDir, file), join(tempDir, file));
+    }
+    migrate(db, tempDir);
+
+    const secondBody = 'Legacy body value';
+    const existingContent = 'Updated formatted content';
+    const secondNoteResult = db
+      .prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)')
+      .run(Number(leadResult.lastInsertRowid), 1, secondBody, existingContent);
+
+    copyFileSync(
+      join(migrationsDir, '005_backfill_note_content.sql'),
+      join(tempDir, '005_backfill_note_content.sql'),
+    );
+    migrate(db, tempDir);
+
+    const note = db
+      .prepare('SELECT body, content FROM notes WHERE id = ?')
+      .get(Number(noteResult.lastInsertRowid));
+    assert.equal(note.body, originalBody);
+    assert.equal(note.content, originalBody);
+
+    const secondNote = db
+      .prepare('SELECT body, content FROM notes WHERE id = ?')
+      .get(Number(secondNoteResult.lastInsertRowid));
+    assert.equal(secondNote.body, secondBody);
+    assert.equal(secondNote.content, existingContent);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
