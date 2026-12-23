@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb, migrate } from '../server/db.js';
+import { createApp } from '../server/app.js';
+import { createMailer } from '../server/lib/mailer.js';
 import { startTestServer, addUser } from './helpers.js';
 
 test('health check responds', async () => {
@@ -731,5 +733,66 @@ test('GET /api/leads returns owner names and note counts without N+1 queries', a
     );
   } finally {
     await t.close();
+  }
+});
+
+// --- Today's lead counter persistence across restarts/instances (Bug 2) ---
+
+test('GET /api/stats computes leadsToday from persisted leads for the current IST day', async () => {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const now = new Date();
+  const istYmd = new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+  const start = new Date(`${istYmd}T00:00:00.000+05:30`);
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  const beforeStart = new Date(start.getTime() - 1);
+  const duringDay = new Date(start.getTime() + 7.5 * 60 * 60 * 1000);
+  const fixedClock = () => now;
+
+  const db = openDb(':memory:');
+  migrate(db);
+
+  const insertLead = db.prepare(
+    'INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)',
+  );
+  // Outside: 1ms before IST day start (excluded)
+  insertLead.run('Before Start', 'before@mail.example', 'msg', beforeStart.toISOString());
+  // Inside: exact IST day start (included)
+  insertLead.run('At Start', 'start@mail.example', 'msg', start.toISOString());
+  // Inside: during the IST day (included)
+  insertLead.run('During Day', 'during@mail.example', 'msg', duringDay.toISOString());
+  // Outside: exact exclusive IST day end (excluded)
+  insertLead.run('At End', 'end@mail.example', 'msg', end.toISOString());
+
+  const app = createApp({ db, mailer: createMailer(db, { delayMs: 5 }), clock: fixedClock });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const initialRes = await fetch(`${base}/api/stats`);
+    const initialBody = await initialRes.json();
+    assert.equal(initialRes.status, 200);
+    assert.deepEqual(initialBody, { leadsToday: 2 });
+
+    const createRes = await fetch(`${base}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'New Enquiry',
+        email: 'new@mail.example',
+        message: 'Hello today',
+        submission_id: 'sub-stats-001',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const afterRes = await fetch(`${base}/api/stats`);
+    const afterBody = await afterRes.json();
+    assert.equal(afterRes.status, 200);
+    assert.deepEqual(afterBody, { leadsToday: 3 });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
   }
 });
