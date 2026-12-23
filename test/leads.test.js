@@ -1,5 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDb, migrate } from '../server/db.js';
 import { startTestServer, addUser } from './helpers.js';
 
 test('health check responds', async () => {
@@ -440,5 +445,189 @@ test('accounts member cannot add notes to leads outside permitted scope', async 
     }
   } finally {
     await f.close();
+  }
+});
+
+// --- Public enquiry submission idempotency (Bug 6) ---
+
+test('first enquiry submission with submission_id returns 201 and creates one lead and one outbox email', async () => {
+  const t = await startTestServer();
+  try {
+    const res = await t.request('/api/leads', {
+      method: 'POST',
+      body: {
+        name: 'Priya Sharma',
+        email: 'priya@mail.example',
+        message: 'Need a quote',
+        team: 'sales',
+        submission_id: 'sub-first-001',
+      },
+    });
+    assert.equal(res.status, 201);
+    assert.equal(typeof res.body.id, 'number');
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+    const saved = t.db.prepare('SELECT id, submission_id FROM leads WHERE id = ?').get(res.body.id);
+    assert.equal(saved.submission_id, 'sub-first-001');
+  } finally {
+    await t.close();
+  }
+});
+
+test('repeating enquiry submission with same submission_id returns 200 with original lead id and no duplicate lead or email', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Priya Sharma',
+      email: 'priya@mail.example',
+      message: 'Need a quote',
+      team: 'sales',
+      submission_id: 'sub-repeat-001',
+    };
+    const first = await t.request('/api/leads', { method: 'POST', body: payload });
+    const second = await t.request('/api/leads', { method: 'POST', body: payload });
+
+    assert.equal(first.status, 201);
+    assert.equal(second.status, 200);
+    assert.equal(second.body.id, first.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('concurrent enquiry submissions with same submission_id create one lead and one outbox email with same lead id', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Arjun Patel',
+      email: 'arjun@mail.example',
+      message: 'Urgent enquiry',
+      team: 'accounts',
+      submission_id: 'sub-concurrent-001',
+    };
+    const [first, second] = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+
+    assert.deepEqual([first.status, second.status].sort((a, b) => a - b), [200, 201]);
+    assert.equal(first.body.id, second.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('enquiry submissions without submission_id create separate leads and separate outbox emails', async () => {
+  const t = await startTestServer();
+  try {
+    const first = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'One', email: 'one@mail.example', message: 'First enquiry' },
+    });
+    const second = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Two', email: 'two@mail.example', message: 'Second enquiry' },
+    });
+
+    assert.equal(first.status, 201);
+    assert.equal(second.status, 201);
+    assert.notEqual(first.body.id, second.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 2);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 2);
+  } finally {
+    await t.close();
+  }
+});
+
+test('enquiry submissions with different submission_ids create separate leads and emails', async () => {
+  const t = await startTestServer();
+  try {
+    const first = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'One', email: 'one@mail.example', message: 'First', submission_id: 'sub-diff-1' },
+    });
+    const second = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'One', email: 'one@mail.example', message: 'First', submission_id: 'sub-diff-2' },
+    });
+
+    assert.equal(first.status, 201);
+    assert.equal(second.status, 201);
+    assert.notEqual(first.body.id, second.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 2);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 2);
+  } finally {
+    await t.close();
+  }
+});
+
+test('public enquiry validation rejects invalid payloads without creating leads or emails', async () => {
+  const t = await startTestServer();
+  try {
+    const missingName = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: '   ', email: 'ok@mail.example', message: 'Hello', submission_id: 'sub-invalid-1' },
+    });
+    const badEmail = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'A', email: 'not-an-email', message: 'Hello', submission_id: 'sub-invalid-2' },
+    });
+    const missingMessage = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'A', email: 'ok@mail.example', message: '  ', submission_id: 'sub-invalid-3' },
+    });
+
+    assert.equal(missingName.status, 400);
+    assert.equal(badEmail.status, 400);
+    assert.equal(missingMessage.status, 400);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 0);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test('migration 004 preserves existing NULL submission_ids and enforces uniqueness on non-NULL submission_ids', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  const db = openDb(':memory:');
+  try {
+    const migrationsDir = fileURLToPath(new URL('../server/migrations', import.meta.url));
+    for (const file of ['001_init.sql', '002_notes.sql', '003_notes_content.sql']) {
+      copyFileSync(join(migrationsDir, file), join(tempDir, file));
+    }
+    migrate(db, tempDir);
+
+    const insert = db.prepare('INSERT INTO leads (name, email, message, submission_id) VALUES (?, ?, ?, ?)');
+    insert.run('Null One', 'n1@mail.example', 'msg 1', null);
+    insert.run('Null Two', 'n2@mail.example', 'msg 2', null);
+    insert.run('With ID', 'id1@mail.example', 'msg 3', 'existing-sub-1');
+
+    const ran = migrate(db);
+    assert.ok(ran.includes('004_submission_idempotency.sql'));
+
+    // Existing rows including multiple NULL submission_ids are preserved.
+    const rows = db.prepare('SELECT name, submission_id FROM leads ORDER BY id').all();
+    assert.equal(rows.length, 3);
+    assert.deepEqual(
+      rows.map((r) => r.submission_id),
+      [null, null, 'existing-sub-1'],
+    );
+
+    // Additional NULL submission_ids are still allowed.
+    insert.run('Null Three', 'n3@mail.example', 'msg 4', null);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads WHERE submission_id IS NULL').get().n, 3);
+
+    // Duplicate non-NULL submission_id is rejected by the database unique index.
+    assert.throws(
+      () => insert.run('Dup', 'dup@mail.example', 'msg 5', 'existing-sub-1'),
+      /UNIQUE constraint failed/i,
+    );
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });
